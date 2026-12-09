@@ -3,6 +3,12 @@ const nextConfig = {
   output: 'standalone',
   reactStrictMode: true,
   poweredByHeader: false,
+  experimental: {
+    // The production container has a read-only root filesystem. Keep the ISR
+    // and fetch cache (revalidate = 15 on /marketplace and /hub/[slug]) in
+    // memory instead of writing regenerated pages into .next/server.
+    isrFlushToDisk: false,
+  },
   env: {
     NEXT_PUBLIC_SITE_URL: process.env.NEXT_PUBLIC_SITE_URL || 'https://aipmedia.cn',
     NEXT_PUBLIC_GATEWAY_URL: process.env.NEXT_PUBLIC_GATEWAY_URL || 'https://gate.aipmedia.cn',

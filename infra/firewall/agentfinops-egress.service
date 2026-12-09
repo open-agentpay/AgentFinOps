@@ -1,0 +1,22 @@
+# Install:
+#   sudo install -m 0755 infra/firewall/marketplace-egress.sh /usr/local/sbin/agentfinops-marketplace-egress
+#   sudo install -m 0644 infra/firewall/agentfinops-egress.service /etc/systemd/system/
+#   echo 'EDGE_NET=10.231.250' | sudo tee /etc/default/agentfinops-egress   # same as compose
+#   sudo systemctl daemon-reload && sudo systemctl enable --now agentfinops-egress
+[Unit]
+Description=AgentFinOps marketplace egress lockdown (iptables)
+# Run before Docker so containers with restart policies never start unprotected.
+Before=docker.service
+After=network-pre.target firewalld.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/agentfinops-egress
+ExecStart=/usr/local/sbin/agentfinops-marketplace-egress apply
+ExecReload=/usr/local/sbin/agentfinops-marketplace-egress apply
+ExecStop=/usr/local/sbin/agentfinops-marketplace-egress remove
+
+[Install]
+WantedBy=multi-user.target

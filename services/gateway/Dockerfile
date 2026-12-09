@@ -4,7 +4,8 @@
 # ==============================================================================
 
 # Stage 1: Build binary
-FROM golang:1.21-alpine AS builder
+# Go 1.21 is long out of support; 1.27 builds the `go 1.21` module unchanged.
+FROM golang:1.27-alpine AS builder
 
 WORKDIR /build
 
@@ -37,28 +38,40 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
       -X 'github.com/open-agentpay/agent-core-sdk/gateway/server.BuildDate=${BUILD_DATE}'" \
     -o /build/bin/gateway ./cmd/gateway
 
-# Stage 2: Runtime image
-FROM alpine:3.19 AS runtime
+# Loopback-only healthcheck (the runtime image has no wget / shell)
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" \
+    -o /build/bin/healthcheck ./cmd/healthcheck
 
-# Install runtime dependencies: ca-certificates for TLS, tzdata, wget for healthcheck
-RUN apk add --no-cache ca-certificates tzdata wget \
-    && addgroup -S agentfinops && adduser -S -G agentfinops agentfinops
+# Minimal root filesystem for the scratch runtime image
+RUN mkdir -p /rootfs/etc/ssl/certs /rootfs/usr/share /rootfs/etc/agentfinops /rootfs/tmp /rootfs/app \
+    && chmod 1777 /rootfs/tmp \
+    && cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ \
+    && cp -r /usr/share/zoneinfo /rootfs/usr/share/zoneinfo \
+    && echo 'agentfinops:x:65532:65532:agentfinops:/nonexistent:/sbin/nologin' > /rootfs/etc/passwd \
+    && echo 'agentfinops:x:65532:' > /rootfs/etc/group \
+    && cp /build/bin/gateway /build/bin/healthcheck /rootfs/app/ \
+    && cp /build/configs/gateway.example.yaml /rootfs/etc/agentfinops/gateway.yaml
+
+# Stage 2: Runtime image
+# FROM scratch: the image contains only the static gateway binary, the
+# healthcheck, CA certificates, tzdata and the default config. No shell,
+# busybox, wget, apk or libc - an RCE in the gateway has no tools to download
+# or run a second stage. All files are owned by root and read-only for the
+# runtime user (uid 65532).
+# Debugging: attach a throwaway toolbox, e.g.
+#   docker run --rm -it --pid container:agentfinops-gateway \
+#     --network container:agentfinops-gateway alpine sh
+FROM scratch AS runtime
+
+COPY --from=builder /rootfs/ /
 
 WORKDIR /app
-
-# Copy binary from builder
-COPY --from=builder /build/bin/gateway /app/gateway
-
-# Create default config directory
-RUN mkdir -p /etc/agentfinops && chown -R agentfinops:agentfinops /app /etc/agentfinops
-COPY --from=builder /build/configs/gateway.example.yaml /etc/agentfinops/gateway.yaml
-
-USER agentfinops
+USER 65532:65532
 
 EXPOSE 8000
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider http://127.0.0.1:8000/healthz || exit 1
+    CMD ["/app/healthcheck", "8000", "/healthz"]
 
 ENTRYPOINT ["/app/gateway"]
 CMD ["-config", "/etc/agentfinops/gateway.yaml"]
