@@ -4,7 +4,27 @@
 #
 # Usage:
 #   docker compose -f docker-compose.caddy.yml up -d
+#
+# Security hardening (2026-12-09, after the agentfinops-marketplace React2Shell
+# compromise) - same policy as docker-compose.prod.yml:
+#   * Only caddy publishes ports (80/443); postgres is on 127.0.0.1 only.
+#   * Two networks: `backend` (postgres + gateway) and `edge` (caddy, gateway,
+#     console, marketplace). Web frontends cannot reach postgres.
+#   * Fixed IPs on `edge`; infra/firewall/marketplace-egress.sh only lets
+#     marketplace open new connections to gateway:8000.
+#   * Read-only root filesystems, noexec tmpfs, no-new-privileges, all Linux
+#     capabilities dropped (re-added only where strictly needed), pid/mem/cpu
+#     limits.
+#   * App images contain no shell or download tools: healthchecks call the
+#     bundled healthcheck binaries.
+#   * Pin IMAGE_TAG to an explicit version; do not deploy :latest.
 # ==============================================================================
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
 
 services:
   # ==============================================================================
@@ -15,6 +35,15 @@ services:
     image: caddy:alpine
     container_name: agentfinops-caddy
     restart: unless-stopped
+    <<: *hardening
+    # Runs as root inside the container only to bind :80/:443.
+    cap_add:
+      - NET_BIND_SERVICE
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    pids_limit: 256
+    mem_limit: 256m
     ports:
       - "80:80"
       - "443:443"
@@ -32,7 +61,8 @@ services:
       - console
       - marketplace
     networks:
-      - agentfinops-net
+      edge:
+        ipv4_address: ${EDGE_NET:-10.231.250}.5
 
   # ==============================================================================
   # 1. PostgreSQL 15 Database (Relational Store)
@@ -41,6 +71,16 @@ services:
     image: postgres:15-alpine
     container_name: agentfinops-postgres
     restart: unless-stopped
+    <<: *hardening
+    # The official entrypoint starts as root, fixes data-dir ownership, then
+    # drops to the postgres user via gosu; these are the capabilities it needs.
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    pids_limit: 256
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-agentfinops}
       POSTGRES_USER: ${POSTGRES_USER:-agentfinops}
@@ -57,7 +97,7 @@ services:
       timeout: 5s
       retries: 5
     networks:
-      - agentfinops-net
+      - backend
 
   # ==============================================================================
   # 2. AgentFinOps Go Gateway Service (Core Payment Proxy & Admin API)
@@ -70,6 +110,11 @@ services:
     image: ${DOCKER_REGISTRY:-openagentpay}/agentfinops-gateway:${IMAGE_TAG:-latest}
     container_name: agentfinops-gateway
     restart: unless-stopped
+    <<: *hardening
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    pids_limit: 256
     depends_on:
       postgres:
         condition: service_healthy
@@ -91,16 +136,32 @@ services:
       WECHAT_PAY_API_V3_KEY: ${WECHAT_PAY_API_V3_KEY:-}
       WECHAT_PAY_PRIVATE_KEY_PATH: ${WECHAT_PAY_PRIVATE_KEY_PATH:-/etc/agentfinops/certs/apiclient_key.pem}
       WECHAT_PAY_NOTIFY_URL: ${WECHAT_PAY_NOTIFY_URL:-}
+      # --- HITL (Human-in-the-Loop) approval IM channels (Epic 1.2) ---
+      # Each channel is optional: leave its webhook URL empty to skip
+      # registering that sender. HITL policy evaluation and the console's
+      # 人工审批中枢 page work even with all three left empty (approve/reject
+      # can still be done manually in the console).
+      FEISHU_WEBHOOK_URL: ${FEISHU_WEBHOOK_URL:-}
+      FEISHU_SIGNING_SECRET: ${FEISHU_SIGNING_SECRET:-}
+      FEISHU_CALLBACK_SECRET: ${FEISHU_CALLBACK_SECRET:-}
+      WECOM_WEBHOOK_URL: ${WECOM_WEBHOOK_URL:-}
+      WECOM_CALLBACK_TOKEN: ${WECOM_CALLBACK_TOKEN:-}
+      DINGTALK_WEBHOOK_URL: ${DINGTALK_WEBHOOK_URL:-}
+      DINGTALK_SIGNING_SECRET: ${DINGTALK_SIGNING_SECRET:-}
+      DINGTALK_CALLBACK_SECRET: ${DINGTALK_CALLBACK_SECRET:-}
     expose:
       - "8000"
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8000/healthz || exit 1"]
+      # Image is FROM scratch; see services/gateway/cmd/healthcheck
+      test: ["CMD", "/app/healthcheck", "8000", "/healthz"]
       interval: 10s
       timeout: 3s
       start_period: 5s
       retries: 3
     networks:
-      - agentfinops-net
+      backend: {}
+      edge:
+        ipv4_address: ${EDGE_NET:-10.231.250}.10
 
   # ==============================================================================
   # 3. AgentFinOps Console (Web Dashboard: Vue 3 + Vite)
@@ -113,22 +174,44 @@ services:
     image: ${DOCKER_REGISTRY:-openagentpay}/agentfinops-console:${IMAGE_TAG:-latest}
     container_name: agentfinops-console
     restart: unless-stopped
+    <<: *hardening
+    # nginx master runs as root, binds :80 and switches workers to the nginx user.
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+      - NET_BIND_SERVICE
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:rw,noexec,nosuid,nodev,size=64m
+      - /run:rw,noexec,nosuid,nodev,size=1m
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    pids_limit: 128
+    mem_limit: 256m
+    cpus: "0.5"
     depends_on:
       gateway:
         condition: service_healthy
     volumes:
       - ./apps/console/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-      - ./apps/console/dist:/usr/share/nginx/html:ro
+      # NOTE: do NOT mount ./apps/console/dist here. The Dockerfile already
+      # COPYs the npm-built dist/ into /usr/share/nginx/html at image build
+      # time; mounting a host dist/ that doesn't exist on a fresh deploy
+      # host (pure image-pull workflow) silently overrides it with an empty
+      # directory, causing Nginx to 403 on every request. See the 2026-12-03
+      # server migration incident for the full root-cause writeup.
     expose:
       - "80"
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:80/ || exit 1"]
+      # See apps/console/healthcheck
+      test: ["CMD", "/usr/local/bin/healthcheck", "80", "/"]
       interval: 10s
       timeout: 3s
       start_period: 5s
       retries: 3
     networks:
-      - agentfinops-net
+      edge:
+        ipv4_address: ${EDGE_NET:-10.231.250}.20
 
   # ==============================================================================
   # 4. AgentFinOps Marketplace Web (Storefront & GEO Portal: Next.js 15)
@@ -145,6 +228,16 @@ services:
     image: ${DOCKER_REGISTRY:-openagentpay}/agentfinops-marketplace:${IMAGE_TAG:-latest}
     container_name: agentfinops-marketplace
     restart: unless-stopped
+    <<: *hardening
+    read_only: true
+    tmpfs:
+      # noexec: dropped payloads (e.g. /tmp/.xxx, /var/tmp/.guard) cannot run.
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      # Next.js ISR / image / fetch cache (runs as nextjs uid 1001).
+      - /app/.next/cache:rw,noexec,nosuid,nodev,size=256m,uid=1001,gid=1001,mode=0755
+    pids_limit: 128
+    mem_limit: 768m
+    cpus: "1.0"
     depends_on:
       gateway:
         condition: service_healthy
@@ -161,13 +254,17 @@ services:
     volumes:
       - ./apps/marketplace-web/public/docs:/app/public/docs:ro
     healthcheck:
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:3000/ || exit 1"]
+      # See apps/marketplace-web/healthcheck.cjs
+      test: ["CMD", "node", "/app/healthcheck.cjs"]
       interval: 10s
       timeout: 3s
       start_period: 5s
       retries: 3
     networks:
-      - agentfinops-net
+      edge:
+        # Fixed IP: infra/firewall/marketplace-egress.sh only lets this
+        # address open new connections to gateway:8000, nothing else.
+        ipv4_address: ${EDGE_NET:-10.231.250}.30
 
 volumes:
   postgres_data:
@@ -178,5 +275,18 @@ volumes:
     driver: local
 
 networks:
-  agentfinops-net:
+  # postgres + gateway only. Not `internal: true`, because that would also
+  # disable the 127.0.0.1 maintenance port of postgres.
+  backend:
     driver: bridge
+  # caddy + public-facing services; gateway bridges both networks.
+  # Fixed bridge name + subnet so host firewall rules can target it.
+  # EDGE_NET must not overlap the VPC / vSwitch CIDR (check `ip route`), and
+  # must match EDGE_NET in /etc/default/agentfinops-egress.
+  edge:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-af-edge
+    ipam:
+      config:
+        - subnet: ${EDGE_NET:-10.231.250}.0/24

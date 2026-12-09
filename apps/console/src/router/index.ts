@@ -94,6 +94,18 @@ export const routes: RouteRecordRaw[] = [
         }
       },
       {
+        path: 'approvals',
+        name: 'Approvals',
+        component: () => import('@/views/approvals/index.vue'),
+        meta: {
+          title: '人工审批中枢',
+          titleKey: 'menu.approvals',
+          icon: 'CircleCheck',
+          requiresAuth: true,
+          roles: ['owner', 'admin', 'operator', 'viewer']
+        }
+      },
+      {
         path: 'versions',
         name: 'Versions',
         component: () => import('@/views/versions/index.vue'),

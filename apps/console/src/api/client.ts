@@ -1,4 +1,5 @@
 import axios from 'axios';
+import type { ApprovalRequest, ApprovalStatus } from '@/types/approval';
 import {
   MOCK_USERS,
   MOCK_TENANTS,
@@ -172,6 +173,56 @@ export const authApi = {
     } catch (err: unknown) {
       if (axios.isAxiosError(err) && err.response?.data?.error) {
         throw new Error(err.response.data.error.message || '密码修改失败');
+      }
+      throw err;
+    }
+  }
+};
+
+// ----------------------------------------------------------------------------
+// HITL Approval Center (Epic 1.2) — see docs/plans/2026-11-07-hitl-approval-architecture.md
+// ----------------------------------------------------------------------------
+export interface ListApprovalsQuery {
+  status?: ApprovalStatus;
+}
+
+export interface ListApprovalsResponse {
+  approvals: ApprovalRequest[];
+  total: number;
+}
+
+export const approvalApi = {
+  async getApprovals(tenantId: string, query: ListApprovalsQuery = {}): Promise<ListApprovalsResponse> {
+    if (!tenantId) return { approvals: [], total: 0 };
+    try {
+      const params: Record<string, string> = {};
+      if (query.status) params.status = query.status;
+      const response = await apiClient.get<ListApprovalsResponse>(`/tenants/${tenantId}/approvals`, { params });
+      return { approvals: response.data.approvals || [], total: response.data.total || 0 };
+    } catch {
+      return { approvals: [], total: 0 };
+    }
+  },
+
+  async approve(tenantId: string, approvalId: string, decidedBy?: string): Promise<ApprovalRequest> {
+    try {
+      const response = await apiClient.post<{ approval: ApprovalRequest }>(`/tenants/${tenantId}/approvals/${approvalId}/approve`, { decided_by: decidedBy });
+      return response.data.approval;
+    } catch (err: unknown) {
+      if (axios.isAxiosError(err) && err.response?.data?.error) {
+        throw new Error(err.response.data.error.message || '批准审批单失败');
+      }
+      throw err;
+    }
+  },
+
+  async reject(tenantId: string, approvalId: string, decidedBy: string | undefined, reason: string): Promise<ApprovalRequest> {
+    try {
+      const response = await apiClient.post<{ approval: ApprovalRequest }>(`/tenants/${tenantId}/approvals/${approvalId}/reject`, { decided_by: decidedBy, reason });
+      return response.data.approval;
+    } catch (err: unknown) {
+      if (axios.isAxiosError(err) && err.response?.data?.error) {
+        throw new Error(err.response.data.error.message || '驳回审批单失败');
       }
       throw err;
     }

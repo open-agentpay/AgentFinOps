@@ -14,6 +14,8 @@ import (
 	_ "github.com/lib/pq"
 
 	"github.com/agentfinops/agentfinops-gateway/internal/enterprise/department"
+	"github.com/agentfinops/agentfinops-gateway/internal/enterprise/hitl"
+	"github.com/agentfinops/agentfinops-gateway/internal/enterprise/hitl/channels"
 	"github.com/agentfinops/agentfinops-gateway/internal/enterprise/quota"
 	"github.com/agentfinops/agentfinops-gateway/internal/payment"
 	"github.com/open-agentpay/agent-core-sdk/gateway/agent"
@@ -96,6 +98,8 @@ func main() {
 	// 4. Initialize enterprise services (Department & Cascade Quota Enforcer & Spend Recorder)
 	var deptSvc department.Service = department.NewMemoryService()
 	var projStore quota.ProjectStore = quota.NewMemoryProjectStore()
+	var hitlSvc hitl.Service = hitl.NewMemoryService()
+	var hitlPolicies hitl.PolicyProvider = hitl.NewMemoryPolicyProvider()
 	if cfg.Database.PostgresURL != "" {
 		if db, dbErr := sql.Open("postgres", cfg.Database.PostgresURL); dbErr == nil {
 			if pingErr := db.Ping(); pingErr == nil {
@@ -107,6 +111,16 @@ func main() {
 				}
 				deptSvc = pgDeptSvc
 				projStore = quota.NewPostgresProjectStore(db)
+
+				pgHitlSvc := hitl.NewPostgresService(db)
+				if initErr := pgHitlSvc.InitSchema(context.Background()); initErr != nil {
+					log.Warn("failed to verify or migrate HITL approval schema", slog.Any("error", initErr))
+				} else {
+					log.Info("HITL approval request schema verified/migrated successfully")
+				}
+				hitlSvc = pgHitlSvc
+				hitlPolicies = hitl.NewPostgresPolicyProvider(db)
+
 				log.Info("connected to PostgreSQL for enterprise department & quota persistence")
 			} else {
 				log.Warn("failed to ping PostgreSQL, falling back to in-memory store", slog.Any("error", pingErr))
@@ -119,6 +133,43 @@ func main() {
 	cascadeEnforcer := quota.NewCascadeQuotaEnforcer(agentEnforcer, projStore, deptSvc, budgetTracker)
 	cascadeRecorder := quota.NewCascadeSpendRecorder(projStore, deptSvc, budgetTracker)
 	deptHandler := department.NewHTTPHandler(deptSvc)
+
+	// 4b. Initialize HITL (Human-in-the-Loop) three-tier risk decision layer.
+	// Wraps the cascade quota enforcer: a quota/rate-limit rejection always
+	// takes priority over and short-circuits the HITL decision.
+	hitlEnforcer := hitl.NewEnforcer(cascadeEnforcer, hitlSvc, hitlPolicies)
+	hitlRecorder := hitl.NewRecorder(cascadeRecorder, hitlSvc)
+	hitlHandler := hitl.NewHTTPHandler(hitlSvc)
+
+	// IM channel registry for HITL approval cards. Each sender is optional —
+	// a channel with no webhook URL configured is simply not registered, so
+	// deployments can enable just one of feishu/wecom/dingtalk (or none,
+	// leaving HITL policy-evaluation-only with console-driven approval).
+	channelRegistry := channels.NewRegistry()
+	if feishuWebhook := os.Getenv("FEISHU_WEBHOOK_URL"); feishuWebhook != "" {
+		channelRegistry.Register(channels.NewFeishuSender(channels.FeishuConfig{
+			WebhookURL:     feishuWebhook,
+			SigningSecret:  os.Getenv("FEISHU_SIGNING_SECRET"),
+			CallbackSecret: os.Getenv("FEISHU_CALLBACK_SECRET"),
+		}))
+		log.Info("feishu HITL approval channel registered")
+	}
+	if wecomWebhook := os.Getenv("WECOM_WEBHOOK_URL"); wecomWebhook != "" {
+		channelRegistry.Register(channels.NewWeComSender(channels.WeComConfig{
+			WebhookURL:    wecomWebhook,
+			CallbackToken: os.Getenv("WECOM_CALLBACK_TOKEN"),
+		}))
+		log.Info("wecom HITL approval channel registered")
+	}
+	if dingtalkWebhook := os.Getenv("DINGTALK_WEBHOOK_URL"); dingtalkWebhook != "" {
+		channelRegistry.Register(channels.NewDingTalkSender(channels.DingTalkConfig{
+			WebhookURL:     dingtalkWebhook,
+			SigningSecret:  os.Getenv("DINGTALK_SIGNING_SECRET"),
+			CallbackSecret: os.Getenv("DINGTALK_CALLBACK_SECRET"),
+		}))
+		log.Info("dingtalk HITL approval channel registered")
+	}
+	hitlWebhookHandler := hitl.NewWebhookHandler(hitlSvc, channelRegistry)
 
 	// 5. Initialize payment provider (WeChat Pay V3 or Sandbox Mock Provider)
 	var payProvider payment.PaymentProvider
@@ -173,10 +224,12 @@ func main() {
 	// 6. Initialize metrics and HTTP server from agent-core-sdk
 	m := metrics.New()
 	srv, err := server.New(cfg, rcuMgr, m,
-		server.WithPolicyEvaluator(cascadeEnforcer),
-		server.WithSpendRecorder(cascadeRecorder),
+		server.WithPolicyEvaluator(hitlEnforcer),
+		server.WithSpendRecorder(hitlRecorder),
 		server.WithTenantSubresource("departments", deptHandler),
+		server.WithTenantSubresource("approvals", hitlHandler),
 		server.WithTenantSubresource("topup-orders", payHandler.TenantSubresourceHandler()),
+		server.WithExtraRoute("/api/v1/webhooks/approvals/", hitlWebhookHandler),
 		server.WithExtraRoute("/api/v1/public/mock-pay/confirm", payHandler.MockConfirmHandler()),
 		server.WithExtraRoute("/api/v1/public/webhooks/wechat-pay", payHandler.WeChatWebhookHandler()),
 	)

@@ -47,6 +47,7 @@ export default {
     departments: '部门与成本中心',
     members: '组织团队与成员',
     routes: '路由与上游',
+    approvals: '人工审批中枢',
     versions: '发布与回滚',
     wallet: '虚拟组织账户与账本',
     agents: 'Agent 管理与审计',

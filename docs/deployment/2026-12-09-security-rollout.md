@@ -40,7 +40,7 @@ cd apps/marketplace-web && npm run typecheck && npm run build
 ```bash
 cd ~/aiPoiject/AgentFinOps
 git add apps/marketplace-web/{package.json,package-lock.json,Dockerfile,next.config.mjs,healthcheck.cjs} \
-        pnpm-lock.yaml docker-compose.prod.yml .env.example \
+        pnpm-lock.yaml docker-compose.prod.yml docker-compose.caddy.yml .env.example \
         services/gateway/Dockerfile services/gateway/cmd/healthcheck/main.go \
         apps/console/Dockerfile apps/console/healthcheck/main.go \
         infra/firewall/ docs/deployment/2026-12-09-security-rollout.md
@@ -74,8 +74,9 @@ console
 - shell entrypoint, busybox, curl, openssl CLI and apk removed
 - loopback-only Go healthcheck
 
-docker-compose.prod.yml
-- publish ports on ${PUBLISH_ADDR:-127.0.0.1}; postgres pinned to 127.0.0.1
+docker-compose.caddy.yml (used on the server) / docker-compose.prod.yml
+- caddy is the only service publishing ports; postgres on 127.0.0.1
+- prod.yml: publish ports on ${PUBLISH_ADDR:-127.0.0.1}; postgres pinned to 127.0.0.1
 - split networks: backend (postgres, gateway) / edge (gateway, console,
   marketplace) with fixed bridge name, subnet and IPs
 - read_only rootfs, noexec tmpfs, no-new-privileges, cap_drop ALL,
@@ -196,15 +197,16 @@ ip route; ip addr                            # 确认 10.231.250.0/24 和 VPC/�
 编辑 `.env`：
 
 - [ ] `IMAGE_TAG=0.3.1-sec`
-- [ ] `PUBLISH_ADDR=127.0.0.1`（反向代理在本机时）或 `本机内网 IP`（代理在 SLB 或其他机器时）。**不要写 0.0.0.0**
-- [ ] `POSTGRES_PORT=...` 改为 `POSTGRES_HOST_PORT=5432`（只写端口号）
+- [ ] 服务器用的是 `docker-compose.caddy.yml`：只有 caddy 对外开放 80/443，其他服务都不映射端口，所以 `PUBLISH_ADDR` 用不到
+- [ ] `POSTGRES_PORT` 保持原样（caddy 版本里它只表示端口号，地址固定是 127.0.0.1）
 - [ ] `EDGE_NET=10.231.250`（如果网段冲突，换一个，和第 6 节里的值保持一致）
 - [ ] `.env` 的权限设为 `chmod 600 .env`
 
 ```bash
 chmod 644 services/gateway/configs/gateway.example.yaml     # gateway 改用 uid 65532 运行，必须可读
-docker compose -f docker-compose.prod.yml config --quiet && echo OK
-docker compose -f docker-compose.prod.yml pull
+chown 65532:65532 certs/apiclient_key.pem && chmod 400 certs/apiclient_key.pem   # 微信支付私钥：只给 gateway 运行用户读
+docker compose -f docker-compose.caddy.yml config --quiet && echo OK
+docker compose -f docker-compose.caddy.yml pull
 ```
 
 - [ ] `config --quiet` 输出 OK，并且镜像都已拉取
@@ -240,9 +242,9 @@ sudo agentfinops-marketplace-egress status
 ## 8. 服务器：部署
 
 ```bash
-docker compose -f docker-compose.prod.yml down            # 网络结构变了，必须先 down。千万不要加 -v
-docker compose -f docker-compose.prod.yml up -d
-docker compose -f docker-compose.prod.yml ps              # 4 个服务都应是 healthy
+docker compose -f docker-compose.caddy.yml down            # 网络结构变了，必须先 down。千万不要加 -v
+docker compose -f docker-compose.caddy.yml up -d --no-build   # 用推送好的镜像，不在服务器上重新构建
+docker compose -f docker-compose.caddy.yml ps              # caddy 运行中，其余 4 个服务都应是 healthy
 ```
 
 - [ ] 4 个服务都是 healthy

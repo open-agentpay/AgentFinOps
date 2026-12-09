@@ -45,6 +45,7 @@ export default {
   menu: {
     dashboard: 'Dashboard',
     departments: 'Departments & Cost Centers',
+    approvals: 'HITL Approval Center',
     members: 'Team & Members',
     routes: 'Routes & Upstreams',
     versions: 'Publish & Rollback',
